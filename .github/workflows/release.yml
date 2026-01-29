@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_version:
+        description: 'Force build for specific version (e.g., v2.0.1). Leave empty for normal release.'
+        required: false
+        default: ''
+
+env:
+  PROJECT_ID: "project-beta-407300"
+  SERVICE_NAME: project-beta-pulse-manager
+  WORKLOAD_IDENTITY_PROVIDER: "projects/228605374820/locations/global/workloadIdentityPools/github-actions-pool/providers/github-oidc"
+  SERVICE_ACCOUNT: "arc-runner-sa@project-beta-407300.iam.gserviceaccount.com"
+  DOCKER_API_VERSION: "1.43"
+
+jobs:
+  release:
+    name: Semantic Release
+    runs-on: project-beta-runners
+    # Skip semantic release job if force_version is specified
+    if: github.event.inputs.force_version == ''
+    permissions:
+      contents: write
+      id-token: write
+
+    outputs:
+      new_release_published: ${{ steps.semantic.outputs.new_release_published }}
+      new_release_version: ${{ steps.semantic.outputs.new_release_version }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Semantic Release
+        id: semantic
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          extra_plugins: |
+            @semantic-release/commit-analyzer
+            @semantic-release/release-notes-generator
+            @semantic-release/github
+          semantic_version: 24
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    name: Build & Push Docker Image
+    runs-on: project-beta-runners
+    needs: release
+    # Run if: normal release detected OR manual force_version specified
+    # Use always() to allow running even when release job is skipped
+    if: always() && (needs.release.outputs.new_release_published == 'true' || github.event.inputs.force_version != '')
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      # Use force_version if specified, otherwise use semantic release version
+      BUILD_VERSION: ${{ github.event.inputs.force_version || needs.release.outputs.new_release_version }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BUILD_VERSION }}
+          fetch-depth: 0
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.SERVICE_ACCOUNT }}
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Configure Docker authentication
+        run: gcloud auth configure-docker gcr.io
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Preflight check - verify GCR push permissions
+        run: |
+          echo "Verifying GCR push permissions before building..."
+          echo "FROM scratch" > /tmp/Dockerfile.test
+          docker build -t gcr.io/${{ env.PROJECT_ID }}/permission-test:check -f /tmp/Dockerfile.test /tmp
+
+          if ! docker push gcr.io/${{ env.PROJECT_ID }}/permission-test:check 2>/dev/null; then
+            echo "Cannot push to GCR - check WIF/IAM permissions"
+            echo "Service Account: ${{ env.SERVICE_ACCOUNT }}"
+            exit 1
+          fi
+
+          gcloud container images delete gcr.io/${{ env.PROJECT_ID }}/permission-test:check --quiet --force-delete-tags 2>/dev/null || true
+          echo "GCR push permissions verified"
+
+      - name: Debug version
+        run: |
+          echo "Build version: '${{ env.BUILD_VERSION }}'"
+          echo "Force version input: '${{ github.event.inputs.force_version }}'"
+          echo "Semantic release version: '${{ needs.release.outputs.new_release_version }}'"
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          load: true
+          tags: |
+            gcr.io/${{ env.PROJECT_ID }}/${{ env.SERVICE_NAME }}:${{ env.BUILD_VERSION }}
+            gcr.io/${{ env.PROJECT_ID }}/${{ env.SERVICE_NAME }}:latest
+
+      - name: Push Docker image
+        run: docker push --all-tags gcr.io/${{ env.PROJECT_ID }}/${{ env.SERVICE_NAME }}
+
+      - name: Output image details
+        run: |
+          echo "### Docker Image Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Version:** ${{ env.BUILD_VERSION }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Image:** \`gcr.io/${{ env.PROJECT_ID }}/${{ env.SERVICE_NAME }}:${{ env.BUILD_VERSION }}\`" >> $GITHUB_STEP_SUMMARY

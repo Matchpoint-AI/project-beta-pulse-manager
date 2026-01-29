@@ -1,0 +1,8 @@
+# Default owners for everything in the repo
+* @Matchpoint-AI/backend
+
+# CI/CD
+.github/ @Matchpoint-AI/platform
+
+# Specs and documentation
+specs/ @Matchpoint-AI/backend @Matchpoint-AI/architecture
